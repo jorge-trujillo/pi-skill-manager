@@ -1,14 +1,20 @@
 """Automation interface; all mutations delegate to the shared Manager."""
 import argparse
 import sys
-from .core import Manager, ManagerError
+from .core import AGENTS, Manager, ManagerError
 
-WARNING = 'Review the source before installing. Skills are untrusted instructions; linking is not compatibility conversion. Claude tools and dependencies are not installed. Use /reload in Pi.'
+BASE_WARNING = 'Review the source before installing. Skills are untrusted instructions; linking is not compatibility conversion. Claude tools and dependencies are not installed.'
+WARNING = BASE_WARNING + ' Use /reload in Pi.'
+OPENCODE_WARNING = BASE_WARNING + ' OpenCode reloads skills automatically; run `opencode reload` if a running session does not pick them up.'
 
 
 def skill_card(skill, installed, *, source=False):
     lines = [f'{skill.name} [{"installed" if installed else "available"}]',
              f'  Identity: {skill.identity}']
+    # OpenCode identifies skills by path-derived ID; show it when it differs from the display name.
+    link = getattr(skill, 'link', None)
+    if link is not None and link != skill.name:
+        lines.append(f'  ID: {link}')
     description = str(skill.description).splitlines() or ['']
     lines.append('  Description: ' + description[0])
     lines.extend('    ' + line for line in description[1:])
@@ -29,7 +35,8 @@ def installed_card(entry):
 
 
 def parser():
-    p = argparse.ArgumentParser(description='Import marketplace skills into Pi')
+    p = argparse.ArgumentParser(description='Import marketplace skills into Pi or OpenCode')
+    p.add_argument('--agent', choices=AGENTS, default='pi', help='Target agent (default: pi)')
     p.add_argument('--agent-dir', help='Agent directory (place before subcommands)')
     groups = p.add_subparsers(dest='group')
     marketplaces = groups.add_parser('marketplace').add_subparsers(dest='operation', required=True)
@@ -48,7 +55,7 @@ def parser():
 
 def main(argv=None, *, manager_factory=Manager):
     args = parser().parse_args(argv)
-    manager = manager_factory(args.agent_dir)
+    manager = manager_factory(args.agent_dir, args.agent)
     try:
         if args.group is None:
             from .tui import run
@@ -79,7 +86,7 @@ def main(argv=None, *, manager_factory=Manager):
             print('Removed link:', args.identity)
         else:
             proposed = manager.select(args.identity, plugin=args.operation == 'install-plugin')
-            print(WARNING)
+            print(OPENCODE_WARNING if manager.agent == 'opencode' else WARNING)
             for skill in proposed:
                 print('Source:', skill.path)
             created = manager.install_plugin(args.identity) if args.operation == 'install-plugin' else manager.install(args.identity)
