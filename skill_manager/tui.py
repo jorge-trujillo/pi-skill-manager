@@ -3,7 +3,7 @@ import curses
 import sys
 import termios
 import textwrap
-from .core import ManagerError
+from .core import AGENT_LABELS, ManagerError
 from .cli import skill_card, installed_card
 
 
@@ -140,7 +140,7 @@ class UI:
 
     def run(self):
         while True:
-            choice = self.menu('Pi Skill Marketplace Manager', ['Add marketplace', 'List marketplaces', 'Browse/install skills', 'Installed skills', 'Update marketplace', 'Quit'])
+            choice = self.menu(f'Skill Marketplace Manager ({AGENT_LABELS[self.manager.agent]})', ['Add marketplace', 'List marketplaces', 'Browse/install skills', 'Installed skills', 'Update marketplace', 'Quit'])
             try:
                 if choice is None or choice == 5:
                     return

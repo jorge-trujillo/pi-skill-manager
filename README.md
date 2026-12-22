@@ -1,8 +1,8 @@
 # Pi Skill Marketplace Manager
 
 A terminal tool for macOS/Linux (Python 3.10+) that discovers skills in Claude
-marketplace repositories and links the ones you choose into your Pi agent
-directory. Git must already be installed.
+marketplace repositories and links the ones you choose into your Pi or OpenCode
+agent directory. Git must already be installed.
 
 - **No repository scripts are run** — browsing and installing never executes
   anything from a marketplace.
@@ -27,8 +27,9 @@ python3 -m venv .venv
 # 4. Install one
 .venv/bin/python pi_skill_manager.py skills install repo/plugin/skill-folder
 
-# 5. Refresh skill discovery in Pi
-/reload
+# 5. Refresh skill discovery
+# Pi: /reload
+# OpenCode: automatic; or run `opencode reload`
 ```
 
 Prefer point-and-click? Run the tool with no subcommand to open an interactive
@@ -38,22 +39,37 @@ curses menu:
 .venv/bin/python pi_skill_manager.py
 ```
 
+Target OpenCode instead of Pi (the default) with `--agent opencode` before any
+subcommand:
+
+```sh
+.venv/bin/python pi_skill_manager.py --agent opencode skills install repo/plugin/skill-folder
+```
+
 ## How storage works
 
 | What | Where |
 |------|-------|
-| Marketplace checkouts | `~/.pi/agent/marketplaces/<marketplace-id>/` |
-| Installed skill symlinks | `~/.pi/agent/skills/<declared-name>` |
+| Marketplace checkouts | `~/.pi/agent/marketplaces/<marketplace-id>/` (Pi, default) or `~/.config/opencode/marketplaces/<marketplace-id>/` (`--agent opencode`) |
+| Installed skill symlinks | `~/.pi/agent/skills/<declared-name>` (Pi) or `~/.config/opencode/skills/<folder-name>` (OpenCode) |
 
+- The OpenCode config directory is `$OPENCODE_CONFIG_DIR` when set, otherwise
+  `$XDG_CONFIG_HOME/opencode`, otherwise `~/.config/opencode`. `--agent-dir`
+  overrides any of these for both agents.
+- Pi links a skill under its **declared frontmatter name**. OpenCode identifies
+  skills by **path**: the symlink's folder name becomes the skill ID (taken
+  from the source folder), and the frontmatter `name` is only a display label —
+  it may contain spaces or be omitted. A skill with a non-string `name` is
+  skipped by OpenCode, so it is reported invalid here too.
 - The marketplace ID defaults to the repository basename; pass `--name` to
   choose a different one when the destination is taken. Manifest display names
   are separate from this ID.
 - A skill's identity is `marketplace/plugin/relative-skill-directory`, including
   nested directories (a skill directly inside `skills/` uses `.`).
 - When you install a skill, its whole directory is linked, so supporting files
-  stay intact. Frontmatter must declare a safe name and a nonempty description;
-  malformed skills and external `source` references are reported, never
-  installed.
+  stay intact. A nonempty `description` is required (OpenCode does not advertise
+  skills without one); malformed skills and external `source` references are
+  reported, never installed.
 - Pass `--agent-dir <dir>` **before** any subcommand to redirect all storage
   somewhere else — useful for testing:
 
@@ -74,6 +90,11 @@ curses menu:
 .venv/bin/python pi_skill_manager.py skills remove declared-name
 .venv/bin/python pi_skill_manager.py marketplace update example
 ```
+
+`--agent {pi,opencode}` (default: `pi`) and `--agent-dir <dir>` both go before
+the subcommand. With `--agent opencode`, `skills remove` and the installed
+listing use the path-derived skill ID (the link's folder name) instead of the
+declared frontmatter name.
 
 Notes:
 
@@ -108,12 +129,16 @@ Launching without a subcommand opens a curses menu: **Add marketplace**,
 - **Review source before installation.** Marketplace contents are untrusted
   executable instructions. Linking is not compatibility conversion: skills may
   require Claude-specific tools or separately installed dependencies, which
-  this tool does not install. Use `/reload` in Pi to refresh skill discovery.
+  this tool does not install. Refresh discovery with `/reload` in Pi; OpenCode
+  picks changes up automatically via its file watcher (or run `opencode
+  reload`).
 - Occupied destinations (including dangling links) are never overwritten.
-  Declared names are checked against recursively discoverable skills in the
-  selected skills directory. Whole-plugin installs preflight every entry and
-  refuse all changes on any conflict; creation errors roll back newly made
-  links. Re-installing an identical managed link is a no-op.
+  Existing skills are checked for name collisions: Pi against recursively
+  discoverable declared names, OpenCode against path-derived IDs (top-level
+  `*.md` files, `SKILL.md` folder names, nested grouping directories, and the
+  legacy `skill/` config directory). Whole-plugin installs preflight every
+  entry and refuse all changes on any conflict; creation errors roll back
+  newly made links. Re-installing an identical managed link is a no-op.
 - Filesystem state defines ownership, not a registry. A managed entry is a
   top-level symlink targeting inside a validated managed checkout, including a
   broken target; links created by others into these checkouts also count as
@@ -122,8 +147,11 @@ Launching without a subcommand opens a curses menu: **Add marketplace**,
   prompt. Invalidated manifests can make links unmanaged until the manifest is
   repaired.
 - The installed view covers only the selected agent skills directory — not Pi
-  packages or project-local skill locations. Invalid existing frontmatter
-  cannot supply a declared name for collision detection.
+  packages, OpenCode project sources (`.opencode/skills`, `.claude/skills`,
+  `.agents/skills` at any project level) or `skills` config entries. OpenCode
+  lets a later source silently override an earlier skill with the same ID, so
+  those other locations are outside this tool's collision checks. Invalid
+  existing frontmatter cannot supply a name for collision detection.
 - Updates refuse dirty worktrees (including untracked files), then run
   `git pull --ff-only`. No reset, automatic merge, stash, unlink, or rename.
   Broken targets, invalid entries, and declared-name collisions are reported.
@@ -143,7 +171,9 @@ Tests use temporary agent directories and local Git fixtures via a
 Python-only `allow_local` test seam — never actual user skills or a
 private/public remote. Coverage includes parsing/containment, unmanaged
 preservation, broken links, collisions, plugin preflight/rollback,
-fast-forward/dirty/diverged updates, CLI lifecycle, and POSIX pseudo-terminal
+fast-forward/dirty/diverged updates, CLI lifecycle, both agent profiles
+(Pi's declared-name linking and OpenCode's path-derived IDs, relaxed
+frontmatter, and ID collision rules), and POSIX pseudo-terminal
 navigation, scrolling, resize, cancellation, and Git terminal handoff. PTY
 restoration verifies canonical/echo/signal flags; macOS Python itself enables
 IUTF8 at startup, so that flag is excluded. Real SSH credential challenges and

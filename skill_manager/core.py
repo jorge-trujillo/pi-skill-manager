@@ -16,6 +16,25 @@ class ManagerError(Exception):
     """An actionable operation failure."""
 
 
+AGENTS = ('pi', 'opencode')
+AGENT_LABELS = {'pi': 'Pi', 'opencode': 'OpenCode'}
+
+
+def opencode_config_dir():
+    """Mirror OpenCode's global config directory: OPENCODE_CONFIG_DIR, then XDG, then ~/.config/opencode."""
+    override = os.environ.get('OPENCODE_CONFIG_DIR')
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get('XDG_CONFIG_HOME')
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg).expanduser() / 'opencode'
+    return Path.home() / '.config' / 'opencode'
+
+
+def default_agent_dir(agent):
+    return str(opencode_config_dir()) if agent == 'opencode' else '~/.pi/agent'
+
+
 def safe_name(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', value):
         raise ManagerError(f'Invalid name: {value!r}; use letters, digits, dot, dash or underscore.')
@@ -30,31 +49,13 @@ def contained(path, root):
     return path.resolve().is_relative_to(root.resolve())
 
 
-def frontmatter(path):
-    try:
-        text = path.read_text()
-        lines = text.splitlines()
-        if not lines or lines[0] != '---':
-            raise ValueError('missing YAML frontmatter')
-        end = lines.index('---', 1)
-        data = yaml.safe_load('\n'.join(lines[1:end]))
-        if not isinstance(data, dict):
-            raise ValueError('frontmatter must be a mapping')
-        name = safe_name(data.get('name'))
-        description = data.get('description')
-        if not isinstance(description, str) or not description.strip():
-            raise ValueError('description must be a nonempty string')
-        return name, description
-    except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
-        raise ManagerError(f'Invalid skill {path}: {exc}') from exc
-
-
 @dataclass
 class Skill:
     identity: str
     name: str
     description: str
     path: Path
+    link: str
 
 
 @dataclass
@@ -67,10 +68,46 @@ class Installed:
 
 
 class Manager:
-    def __init__(self, agent_dir=None):
-        self.agent_dir = Path(agent_dir or '~/.pi/agent').expanduser().absolute()
+    def __init__(self, agent_dir=None, agent='pi'):
+        if agent not in AGENTS:
+            raise ManagerError(f'Unknown agent {agent!r}; expected one of: {", ".join(AGENTS)}.')
+        self.agent = agent
+        self.agent_dir = Path(agent_dir or default_agent_dir(agent)).expanduser().absolute()
         self.marketplaces_dir = self.agent_dir / 'marketplaces'
         self.skills_dir = self.agent_dir / 'skills'
+
+    def parse_frontmatter(self, path, folder):
+        """Validate SKILL.md frontmatter for the selected agent.
+
+        Returns (display name, description, install link name). Pi identifies skills by the
+        declared frontmatter name; OpenCode identifies them by the path-derived directory
+        name, so the link name is the source folder basename there.
+        """
+        try:
+            text = path.read_text()
+            lines = text.splitlines()
+            if not lines or lines[0] != '---':
+                raise ValueError('missing YAML frontmatter')
+            end = lines.index('---', 1)
+            data = yaml.safe_load('\n'.join(lines[1:end]))
+            if not isinstance(data, dict):
+                raise ValueError('frontmatter must be a mapping')
+        except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
+            raise ManagerError(f'Invalid skill {path}: {exc}') from exc
+        if self.agent == 'pi':
+            name = safe_name(data.get('name'))
+            description = data.get('description')
+            if not isinstance(description, str) or not description.strip():
+                raise ManagerError(f'Invalid skill {path}: description must be a nonempty string')
+            return name, description, name
+        name = data.get('name')
+        if name is not None and not isinstance(name, str):
+            raise ManagerError(f'Invalid skill {path}: name must be a string')
+        description = data.get('description')
+        if not isinstance(description, str) or not description.strip():
+            raise ManagerError(f'Invalid skill {path}: description must be a nonempty string')
+        link = safe_name(folder.name)
+        return (name if name else link), description, link
 
     def git(self, *args):
         try:
@@ -171,8 +208,8 @@ class Manager:
                 try:
                     if not contained(file, root):
                         raise ManagerError(f'Skill path escapes checkout: {file}')
-                    declared, description = frontmatter(file)
-                    skills.append(Skill(identity, declared, description, file.parent.resolve()))
+                    display, description, link = self.parse_frontmatter(file, file.parent)
+                    skills.append(Skill(identity, display, description, file.parent.resolve(), link))
                 except ManagerError as exc:
                     issues.append(f'{identity}: {exc}')
         return skills, issues
@@ -202,6 +239,9 @@ class Manager:
         return entries
 
     def existing_names(self):
+        """Occupied names for collision checks: Pi's declared names, or OpenCode's path-derived IDs."""
+        if self.agent == 'opencode':
+            return self.existing_ids()
         names = {}
         if self.skills_dir.exists():
             files = set(self.skills_dir.rglob('SKILL.md'))
@@ -210,11 +250,39 @@ class Manager:
                     files.update(entry.rglob('SKILL.md'))
             for file in files:
                 try:
-                    name, _ = frontmatter(file)
+                    name, _, _ = self.parse_frontmatter(file, file.parent)
                     names.setdefault(name, set()).add(file.parent.resolve())
                 except ManagerError:
                     pass
         return names
+
+    def existing_ids(self):
+        """OpenCode IDs derivable from path structure in the skills and legacy skill directories."""
+        ids = {}
+        for root in (self.skills_dir, self.agent_dir / 'skill'):
+            self._collect_ids(root, 0, ids)
+        return ids
+
+    def _collect_ids(self, directory, depth, ids):
+        """Mirror OpenCode's skill scan: a directory holding SKILL.md is one skill (not
+        searched further); the source root also yields flat *.md IDs; hidden and ignored
+        directories are skipped; search stops six directories deep."""
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            return
+        entries = [entry for entry in entries if not entry.name.startswith('.') and entry.name != 'node_modules']
+        if any(entry.name == 'SKILL.md' and entry.is_file() for entry in entries):
+            ids.setdefault(directory.name, set()).add(directory.resolve())
+            return
+        if depth == 0:
+            for entry in entries:
+                if entry.is_file() and entry.name.endswith('.md'):
+                    ids.setdefault(entry.name[:-3], set()).add(directory.resolve())
+        if depth < 6:
+            for entry in entries:
+                if entry.is_dir():
+                    self._collect_ids(entry, depth + 1, ids)
 
     def select(self, identity, plugin=False):
         skills, issues = self.discover()
@@ -232,18 +300,19 @@ class Manager:
     def install_many(self, proposed):
         existing = self.existing_names()
         managed = {e.name: e for e in self.installed()}
+        collision_label = 'Declared-name' if self.agent == 'pi' else 'ID'
         names, pending = set(), []
         for skill in proposed:
-            if skill.name in names:
-                raise ManagerError(f'Plugin declares duplicate name: {skill.name}')
-            names.add(skill.name)
-            destination = self.skills_dir / skill.name
-            entry = managed.get(skill.name)
+            if skill.link in names:
+                raise ManagerError(f'Plugin declares duplicate name: {skill.link}')
+            names.add(skill.link)
+            destination = self.skills_dir / skill.link
+            entry = managed.get(skill.link)
             identical = entry and entry.managed and entry.target == skill.path
             if os.path.lexists(destination) and not identical:
                 raise ManagerError(f'Destination occupied: {destination}')
-            if existing.get(skill.name, set()) - ({skill.path} if identical else set()):
-                raise ManagerError(f'Declared-name collision: {skill.name}')
+            if existing.get(skill.link, set()) - ({skill.path} if identical else set()):
+                raise ManagerError(f'{collision_label} collision: {skill.link}')
             if not identical:
                 pending.append((destination, skill.path))
         self.skills_dir.mkdir(parents=True, exist_ok=True)
@@ -281,10 +350,11 @@ class Manager:
             raise ManagerError('Checkout is dirty; commit or remove changes before updating.')
         self.git('-C', root, 'pull', '--ff-only')
         available, issues = self.discover()
+        collision_label = 'declared-name' if self.agent == 'pi' else 'ID'
         declared = {}
         for skill in available:
-            declared.setdefault(skill.name, set()).add(skill.path)
-        issues.extend(f'discoverable declared-name collision: {n}' for n, paths in declared.items() if len(paths) > 1)
+            declared.setdefault(skill.link, set()).add(skill.path)
+        issues.extend(f'discoverable {collision_label} collision: {n}' for n, paths in declared.items() if len(paths) > 1)
         issues.extend(f'broken installed target: {e.name} -> {e.target}' for e in self.installed() if e.broken)
-        issues.extend(f'declared-name collision: {n}' for n, paths in self.existing_names().items() if len(paths) > 1)
+        issues.extend(f'{collision_label} collision: {n}' for n, paths in self.existing_names().items() if len(paths) > 1)
         return issues
